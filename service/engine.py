@@ -12,8 +12,12 @@ Event-driven workflow coordination managing the complete lifecycle:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
+import json
 import logging
 import sys
+import time
 from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
@@ -134,6 +138,9 @@ class OrchestratorEngine:
             WorkflowType.MEETING_SUMMARY: self._handle_meeting_summary_workflow,
             WorkflowType.FOLLOWUP: self._handle_followup_workflow,
         }
+
+        self.slack_integration_url: Optional[str] = config.get("slack_integration_url")
+        self.slack_signing_secret: Optional[str] = config.get("slack_signing_secret")
         
         # Running flag
         self._running = False
@@ -436,6 +443,11 @@ class OrchestratorEngine:
         
         task_id = f"summarize-{workflow.meeting_id}"
         
+        if not self.slack_signing_secret:
+            logger.warning(
+                "Slack signing secret not configured; attempting unsigned Slack follow-up request."
+            )
+
         try:
             # Publish agent invoked event
             invoked_event = AgentInvokedEvent(
@@ -542,9 +554,10 @@ class OrchestratorEngine:
             followup_result = response.json()
             
             workflow.completed_steps.append("invoke_followup")
-            
-            # Publish follow-up sent event
-            followup_event = FollowupSentEvent(
+
+            events_to_publish: List[FollowupSentEvent] = []
+
+            email_event = FollowupSentEvent(
                 meeting_id=workflow.meeting_id,
                 followup_type="email",
                 message_id=followup_result.get("message_id"),
@@ -553,13 +566,101 @@ class OrchestratorEngine:
                 source_service="orchestrator",
                 correlation_id=workflow.workflow_id,
             )
-            await self.event_bus.publish(followup_event)
+            events_to_publish.append(email_event)
+
+            slack_payload = followup_result.get("slack") or {}
+            if slack_payload.get("send"):
+                slack_result = await self._send_slack_followup(workflow, slack_payload)
+                events_to_publish.append(
+                    FollowupSentEvent(
+                        meeting_id=workflow.meeting_id,
+                        followup_type="slack",
+                        message_id=slack_result.get("message_ts"),
+                        recipients=[slack_result["channel"]] if slack_result.get("channel") else [],
+                        status=slack_result.get("status", "skipped"),
+                        source_service="orchestrator",
+                        correlation_id=workflow.workflow_id,
+                    )
+                )
+
+            for followup_event in events_to_publish:
+                await self.event_bus.publish(followup_event)
             
             await self._save_workflow_state(workflow)
             
         except httpx.HTTPError as exc:
             logger.exception("Failed to invoke follow-up agent: %s", exc)
             raise
+
+    async def _send_slack_followup(
+        self,
+        workflow: WorkflowState,
+        slack_payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        channel = slack_payload.get("channel")
+        if not channel:
+            logger.warning(
+                "Slack follow-up requested but channel missing (workflow=%s)",
+                workflow.workflow_id,
+            )
+            return {"status": "failed"}
+
+        if not self.slack_integration_url:
+            logger.warning(
+                "Slack integration URL not configured; skipping Slack follow-up (workflow=%s)",
+                workflow.workflow_id,
+            )
+            return {"status": "skipped", "channel": channel}
+
+        payload = {
+            "channel": channel,
+            "text": slack_payload.get("message") or "Meeting follow-up summary available.",
+            "blocks": slack_payload.get("blocks") or None,
+            "metadata": {
+                "workflow_id": workflow.workflow_id,
+                "meeting_id": workflow.meeting_id,
+            },
+        }
+
+        try:
+            response_data = await self._post_to_slack_integration("/messages", payload)
+            message_ts = response_data.get("ts") or response_data.get("message", {}).get("ts")
+            logger.info(
+                "Posted Slack follow-up for workflow %s (channel=%s, ts=%s)",
+                workflow.workflow_id,
+                channel,
+                message_ts,
+            )
+            return {"status": "sent", "message_ts": message_ts, "channel": channel}
+        except httpx.HTTPError as exc:
+            logger.exception(
+                "Failed to post Slack follow-up for workflow %s: %s",
+                workflow.workflow_id,
+                exc,
+            )
+            return {"status": "failed", "channel": channel}
+
+    async def _post_to_slack_integration(self, path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        url = self.slack_integration_url.rstrip("/") + path
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+
+        if self.slack_signing_secret:
+            timestamp = str(int(time.time()))
+            basestring = b"v0:" + timestamp.encode("utf-8") + b":" + body
+            signature = hmac.new(
+                self.slack_signing_secret.encode("utf-8"),
+                basestring,
+                hashlib.sha256,
+            ).hexdigest()
+            headers["X-Slack-Request-Timestamp"] = timestamp
+            headers["X-Slack-Signature"] = f"v0={signature}"
+
+        response = await self.http_client.post(url, content=body, headers=headers)
+        response.raise_for_status()
+        if not response.content:
+            return {}
+        return response.json()
 
     async def _handle_workflow_failure(self, workflow: WorkflowState) -> None:
         """Handle workflow failure with retry logic.
@@ -654,4 +755,3 @@ class OrchestratorEngine:
             return workflow
         
         return None
-

@@ -81,6 +81,11 @@ class OrchestratorService:
             "agent_communicator",
             lambda: check_http_endpoint(f"{self.settings.agent_communicator_url}/health"),
         )
+        if self.settings.slack_integration_url:
+            self.health_checker.register_check(
+                "slack_integration",
+                lambda: check_http_endpoint(f"{self.settings.slack_integration_url}/health"),
+            )
 
     async def initialize(self) -> None:
         """Initialize async components."""
@@ -96,6 +101,8 @@ class OrchestratorService:
                 "agent_followup_url": self.settings.agent_followup_url,
                 "agent_communicator_url": self.settings.agent_communicator_url,
                 "followup_delay_seconds": 900,  # 15 minutes
+                "slack_integration_url": self.settings.slack_integration_url,
+                "slack_signing_secret": self.settings.slack_signing_secret,
             },
         )
         
@@ -297,4 +304,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

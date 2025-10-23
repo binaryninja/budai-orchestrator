@@ -166,6 +166,13 @@ class OrchestratorSettings(BaseServiceSettings):
 
     service_name: str = "orchestrator"
     port: int = Field(8001, description="HTTP port")
+    slack_integration_url: str = Field(
+        "http://slack-integration:8006",
+        description="Slack Integration service base URL",
+    )
+    slack_signing_secret: Optional[str] = Field(
+        None, description="Slack signing secret for internal requests"
+    )
 
     # Workflow configuration
     poll_interval_seconds: int = Field(30, description="Event polling interval")
@@ -226,4 +233,3 @@ def create_service_settings(service_name: str) -> BaseServiceSettings:
 
     settings_class = settings_map.get(service_name, BaseServiceSettings)
     return settings_class()
-
